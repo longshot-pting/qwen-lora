@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title><!-- MODEL_VERSION --> 验证集闭环语义复核</title>
+<style>
+body{font:15px/1.6 system-ui,sans-serif;background:#f4f6f9;color:#182332;margin:0;padding:24px}
+main{max-width:1500px;margin:auto}h1{font-size:26px;margin:0}button,input,select{font:inherit;padding:7px;border:1px solid #b8c3d1;border-radius:5px;background:white}
+.bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:14px 0}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+section,details{background:white;border:1px solid #dce2ea;border-radius:8px;padding:16px;margin:12px 0;min-width:0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,monospace}summary{cursor:pointer;font-weight:600}
+.images{display:flex;gap:10px;overflow:auto;max-height:420px}.images img{width:220px;max-height:360px;object-fit:contain;object-position:top}
+.bad{color:#a52d1d}a{color:#175ba9}.note{color:#59677b}@media(max-width:850px){.grid{grid-template-columns:1fr}body{padding:12px}}
+</style>
+<main><h1><!-- MODEL_VERSION --> 验证集 · 完整 episode 闭环评测</h1>
+<p class="note">跨窗口只传递模型生成的 observed_actions；计数使用模型定位与恢复。标签一致率衡量与参考答案的一致性，解释、证据和动作描述需结合图片人工复核。</p>
+<details><summary>评测统计</summary><pre id="metrics"></pre></details>
+<div class="bar"><input id="episode" placeholder="筛选 episode ID" aria-label="episode ID">
+<select id="filter" aria-label="筛选类型"><option value="all">全部样本</option><option value="different">标签不一致</option><option value="invalid">输出无效 / 未运行</option><option value="positive">参考答案含异常</option><option value="length">输出截断</option><option value="window">主窗口</option><option value="count_review">计数复核</option></select>
+<button id="prev">上一条</button><button id="next">下一条</button><span id="position"></span></div>
+<select id="cases" aria-label="选择样本" style="max-width:100%;width:750px"></select>
+<h2 id="title"></h2><p id="state"></p><p><a id="result">Episode 完整结果</a> · <a id="calls">全部实际调用（含计数恢复）</a></p>
+<section><h3>标签差异</h3><pre id="diff"></pre></section>
+<div class="grid"><section><h3>参考答案</h3><pre id="reference"></pre></section><section><h3>模型输出</h3><pre id="model"></pre></section></div>
+<details><summary>模型实际输入（包含模型生成的累计历史）</summary><pre id="prompt"></pre></details>
+<section><h3>模型实际输入图片</h3><p id="image-note" class="note"></p><div id="images" class="images"></div></section>
+<details id="video-section" hidden><summary>视频采样信息与源相机</summary><p class="note">三路画面按采样时刻合成为胸部在上、双腕在下的帧。源视频链接显示原始相机，实际采样时刻见下方描述。</p><p id="video-links"></p><pre id="video-metadata"></pre></details>
+<details><summary>参考输入图片（计数位置可能与模型不同）</summary><div id="reference-images" class="images"></div></details>
+</main>
+<script id="data" type="application/json"><!-- REVIEW_DATA --></script>
+<script>
+'use strict';
+const data=JSON.parse(document.getElementById('data').textContent);
+const el=id=>document.getElementById(id),show=(id,value)=>el(id).textContent=typeof value==='string'?value:JSON.stringify(value,null,2);
+let selected=[],index=0;
+show('metrics',data.metrics);
+function gallery(id,urls){const host=el(id);host.replaceChildren();for(const [i,url] of urls.entries()){const link=document.createElement('a');link.href=url;link.target='_blank';link.rel='noopener';const img=document.createElement('img');img.src=url;img.loading='lazy';img.alt='图片 '+(i+1);link.append(img);host.append(link);}}
+function render(){el('video-section').hidden=true;el('video-links').replaceChildren();show('video-metadata','');if(!selected.length){show('title','没有符合条件的样本');show('position','0 / 0');for(const id of ['state','diff','reference','model','prompt','image-note'])show(id,'');gallery('images',[]);gallery('reference-images',[]);for(const id of ['result','calls'])el(id).removeAttribute('href');return;}
+const c=selected[index];el('cases').selectedIndex=index;show('position',`${index+1} / ${selected.length}`);show('title',`Episode ${c.episode_raw_id} · ${c.kind} ${c.identity} · row ${c.row}`);
+show('state',`${c.valid?'格式有效':'格式无效或未运行'} | finish_reason: ${c.finish_reason} | ${c.error||''}`);el('state').className=c.valid?'':'bad';
+el('result').href=c.result_url;el('calls').href=c.calls_url;show('diff',c.differences.length?c.differences:'结构化标签一致；仍需检查描述与证据是否符合画面。');show('reference',c.reference);show('model',c.model);show('prompt',c.input_messages);
+const clips=c.input_video_metadata||[];el('video-section').hidden=!clips.length;show('video-metadata',clips);for(const source of c.source_video_urls||[]){const a=document.createElement('a');a.href=source.url;a.textContent=source.camera+' 源视频 ';a.target='_blank';a.rel='noopener';el('video-links').append(a);}
+show('image-note',clips.length?'实际输入为原生视频，展开下方可查看完整采样时刻及三路源视频。':c.model_image_urls.length?'点击图片可放大。':'该项没有模型输入媒体，可能因前序窗口失败未运行，或为计数流程直接返回结果。');gallery('images',c.model_image_urls);gallery('reference-images',c.reference_image_urls);}
+function filter(){const eid=el('episode').value.trim(),kind=el('filter').value;selected=data.cases.filter(c=>String(c.episode_raw_id).includes(eid)&&(kind==='all'||kind==='different'&&c.differences.length||kind==='invalid'&&!c.valid||kind==='positive'&&c.reference_positive||kind==='length'&&c.finish_reason==='length'||c.kind===kind));index=0;el('cases').replaceChildren(...selected.map(c=>{const option=document.createElement('option');option.textContent=`${c.episode_raw_id} / ${c.kind} ${c.identity} / row ${c.row}${c.valid?'':' / 无效'}${c.differences.length?' / 标签差异':''}`;return option;}));render();}
+el('episode').oninput=filter;el('filter').onchange=filter;el('cases').onchange=()=>{index=el('cases').selectedIndex;render();};el('prev').onclick=()=>{if(selected.length)index=(index+selected.length-1)%selected.length;render();};el('next').onclick=()=>{if(selected.length)index=(index+1)%selected.length;render();};filter();
+</script></html>

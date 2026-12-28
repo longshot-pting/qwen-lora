@@ -1,0 +1,272 @@
+--- a/bench/l2_windows.py
++++ b/bench/l2_windows.py
+@@ -90,27 +90,41 @@
+     return result
+ 
+ def windows_for(events: list[dict], *, context_seconds: float | None = None,
+-                core_events: int = 4, context_events: int = 1) -> list[dict]:
++                core_events: int = 4, context_events: int = 1,
++                max_window_seconds: int | None = None) -> list[dict]:
++    """Split overlong core groups without trimming a single L2 or its context."""
++    def shown_interval(first: int, stop: int) -> tuple[float, float]:
++        if context_seconds is None:
++            return (events[max(0, first - context_events)]["start_s"],
++                    events[min(len(events), stop + context_events) - 1]["end_s"])
++        return (max(0.0, events[first]["start_s"] - context_seconds),
++                min(events[-1]["end_s"], events[stop - 1]["end_s"] + context_seconds))
++
+     result = []
+-    for core_start in range(0, len(events), core_events):
+-        core_end = min(len(events), core_start + core_events)
+-        if context_seconds is None:
+-            shown_start = max(0, core_start - context_events)
+-            shown_end = min(len(events), core_end + context_events)
+-            start_s = events[shown_start]["start_s"]
+-            end_s = events[shown_end - 1]["end_s"]
+-        else:
+-            start_s = max(0.0, events[core_start]["start_s"] - context_seconds)
+-            end_s = min(events[-1]["end_s"], events[core_end - 1]["end_s"] + context_seconds)
+-            shown_start = next(i for i, event in enumerate(events) if event["end_s"] > start_s)
+-            shown_end = max(i for i, event in enumerate(events, 1) if event["start_s"] < end_s)
+-        result.append({"index": len(result) + 1,
+-                       "start_s": start_s,
+-                       "end_s": end_s,
+-                       "core_start_s": events[core_start]["start_s"],
+-                       "core_end_s": events[core_end - 1]["end_s"],
+-                       "core_l2_indexes": list(range(core_start + 1, core_end + 1)),
+-                       "shown_l2_indexes": list(range(shown_start + 1, shown_end + 1))})
++    for group_start in range(0, len(events), core_events):
++        group_end = min(len(events), group_start + core_events)
++        core_start = group_start
++        while core_start < group_end:
++            core_end = group_end
++            start_s, end_s = shown_interval(core_start, core_end)
++            while (max_window_seconds is not None and core_end > core_start + 1
++                   and end_s - start_s >= max_window_seconds - 1e-8):
++                core_end -= 1
++                start_s, end_s = shown_interval(core_start, core_end)
++            if context_seconds is None:
++                shown_start = max(0, core_start - context_events)
++                shown_end = min(len(events), core_end + context_events)
++            else:
++                shown_start = next(i for i, event in enumerate(events) if event["end_s"] > start_s)
++                shown_end = max(i for i, event in enumerate(events, 1) if event["start_s"] < end_s)
++            result.append({"index": len(result) + 1,
++                           "start_s": start_s,
++                           "end_s": end_s,
++                           "core_start_s": events[core_start]["start_s"],
++                           "core_end_s": events[core_end - 1]["end_s"],
++                           "core_l2_indexes": list(range(core_start + 1, core_end + 1)),
++                           "shown_l2_indexes": list(range(shown_start + 1, shown_end + 1))})
++            core_start = core_end
+     return result
+ 
+ def fingerprint(episode: dict, video: Path, template: str, events: list[dict],
+@@ -212,7 +226,8 @@
+                     pipeline_id: str, include_descriptions: bool = True,
+                     videos: dict[str, Path] | None = None,
+                     sample_fps: int = SAMPLE_FPS,
+-                    keep_causal_boundary_context: bool = False) -> list[tuple[dict, dict]]:
++                    keep_causal_boundary_context: bool = False,
++                    max_window_seconds: int | None = None) -> list[tuple[dict, dict]]:
+     if sample_fps < 1:
+         raise ValueError("sample_fps must be positive")
+     if not video.is_file():
+@@ -227,7 +242,8 @@
+             if abs(qc.duration(videos[camera]) - video_seconds) > 1 / ANNOTATION_FPS + 0.002:
+                 raise ValueError(f"Unsynchronized {camera} video duration")
+     request_factory = views.make_request if videos is not None else head.make_request
+-    windows = windows_for(events, context_seconds=context_seconds, core_events=core_events)
++    windows = windows_for(events, context_seconds=context_seconds, core_events=core_events,
++                          max_window_seconds=max_window_seconds)
+     prepared = []
+     for window in windows:
+         window_index = window["index"]
+--- a/bench/object_sop_visible_l2_fine_benchmark.py
++++ b/bench/object_sop_visible_l2_fine_benchmark.py
+@@ -351,6 +351,8 @@
+     parser.add_argument("--tile-width", type=int, default=320)
+     parser.add_argument("--max-request-mib", type=float, default=18.0)
+     parser.add_argument("--max-sheets", type=int, default=sop.MAX_GEMINI_IMAGES - 2)
++    parser.add_argument("--max-window-seconds", type=int, default=120,
++                        help="Exclusive cap including context for multi-L2 windows; 0 uses legacy grouping")
+     parser.add_argument("--fine-fps", type=int, default=sop.DEFAULT_FINE_FPS)
+     parser.add_argument("--workers", type=int, default=4)
+     parser.add_argument("--transport-rounds", type=int, default=3,
+@@ -363,6 +365,10 @@
+         parser.error("--no-action-handoff requires --l2-descriptions")
+     args.pipeline_id = (HISTORY_PIPELINE_ID if args.no_action_handoff else
+                         DESCRIPTIONS_PIPELINE_ID if args.l2_descriptions else PIPELINE_ID)
++    if args.max_window_seconds < 0:
++        parser.error("--max-window-seconds must be nonnegative")
++    window_suffix = f"_max{args.max_window_seconds}s" if args.max_window_seconds else ""
++    args.pipeline_id += window_suffix
+     if args.prompt is None:
+         name = ("object_sop_visible_l2_fine_description_history_prompt.md" if args.no_action_handoff else
+                 "object_sop_visible_l2_fine_descriptions_prompt.md" if args.l2_descriptions else
+@@ -373,6 +379,7 @@
+                     if args.no_action_handoff else
+                     DEFAULT_BENCH_DIR / "object_sop_visible_l2_run_fine_labels_with_l2_descriptions_v2"
+                     if args.l2_descriptions else DEFAULT_OUT)
++        args.out = args.out.with_name(args.out.name + window_suffix)
+     if not 0 < args.max_request_mib <= 19 or args.tile_width < 192 or args.workers < 1:
+         parser.error("Invalid request size, tile width, or worker count")
+     if not 1 <= args.transport_rounds <= 10:
+@@ -397,9 +404,11 @@
+         parser.error("Every episode needs pass/fail object, visibility, and SOP labels")
+     annotations = (l2.load_annotations(args.annotations, episodes) if args.l2_descriptions else
+                    l2.load_boundaries(args.annotations, episodes))
++    previous = sop.load_latest_results(args.out / "results.jsonl")
++    if any(row.get("pipeline_id") != args.pipeline_id for row in previous.values()):
++        parser.error(f"{args.out} contains results from a different pipeline; choose a new --out directory")
+     if args.command == "metrics":
+-        latest = sop.load_latest_results(args.out / "results.jsonl")
+-        report = score(episodes, latest, args.model,
++        report = score(episodes, previous, args.model,
+                        args.uncertain_policy, args.pipeline_id)
+         sop.write_json(args.out / "metrics.json", report)
+         print(json.dumps(report, ensure_ascii=False, indent=2))
+@@ -416,7 +425,6 @@
+     if args.no_action_handoff and any(marker in template for marker in
+                                       ("{{OBSERVED_ACTIONS_HANDOFF}}", "{{PREVIOUS_CORE_ACTION}}")):
+         parser.error("Source-history prompt cannot contain model action handoff markers")
+-    previous = sop.load_latest_results(args.out / "results.jsonl")
+     endpoint = (sop.ASTRA_ENDPOINT if args.model == sop.ASTRA_MODEL else sop.quickrouter_base_url())
+     api_key = sop.load_quickrouter_key(args.model) if args.command == "run" else None
+     if args.command == "run" and not api_key:
+@@ -444,6 +452,7 @@
+                                            max_sheets=args.max_sheets,
+                                            save_request=True,
+                                            context_seconds=PADDING_S, core_events=CORE_EVENTS,
++                                           max_window_seconds=args.max_window_seconds or None,
+                                            pipeline_id=args.pipeline_id,
+                                            include_descriptions=args.l2_descriptions,
+                                            keep_causal_boundary_context=args.l2_descriptions,
+@@ -452,7 +461,8 @@
+                 print(f"[{position}/{len(episodes)}] {episode_id}: prepared {len(prepared)} windows", flush=True)
+                 return None
+             windows = l2.windows_for(events, context_seconds=PADDING_S,
+-                                     core_events=CORE_EVENTS)
++                                     core_events=CORE_EVENTS,
++                                     max_window_seconds=args.max_window_seconds or None)
+             if [i for window in windows for i in window["core_l2_indexes"]] != list(range(1, len(events) + 1)):
+                 raise ValueError("L2 core coverage is incomplete")
+             rows = []
+--- a/scripts/run_fine_label_500_v3.py
++++ b/scripts/run_fine_label_500_v3.py
+@@ -89,7 +89,8 @@
+     temporary.replace(path)
+ 
+ 
+-def latest_status(results_path: Path, selected: list[dict], model: str) -> dict:
++def latest_status(results_path: Path, selected: list[dict], model: str, *,
++                  pipeline_id: str = PIPELINE_ID) -> dict:
+     latest = {}
+     if results_path.is_file():
+         with results_path.open(encoding="utf-8") as source:
+@@ -106,7 +107,7 @@
+         row = latest.get(episode_id)
+         if row is None:
+             status["pending"] += 1
+-        elif (row.get("status") == "ok" and row.get("pipeline_id") == PIPELINE_ID
++        elif (row.get("status") == "ok" and row.get("pipeline_id") == pipeline_id
+               and row.get("model") == model):
+             status["ok"] += 1
+         elif row.get("status") == "error":
+@@ -120,22 +121,30 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("command", choices=("plan", "prepare", "inspect", "run", "metrics", "status"))
+     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
+-    parser.add_argument("--out-root", type=Path, default=DEFAULT_OUT)
++    parser.add_argument("--out-root", type=Path)
+     parser.add_argument("--start", type=int, default=0, help="Offset in the balanced, deterministic 500-episode order")
+     parser.add_argument("--count", type=int, default=12, help="Episodes in this batch; default covers two of each label combination")
+     parser.add_argument("--model", default="gpt-6-astra")
+     parser.add_argument("--workers", type=int, default=4)
++    parser.add_argument("--max-window-seconds", type=int, default=120,
++                        help="Exclusive cap including context for multi-L2 windows; 0 uses legacy grouping")
+     parser.add_argument("--force", action="store_true", help="Re-run completed episodes and incur model cost")
+     args = parser.parse_args()
+     if args.start < 0 or args.count < 1 or args.start + args.count > 500:
+         parser.error("--start and --count must select 1 to 500 episodes")
+     if args.workers < 1:
+         parser.error("--workers must be positive")
++    if args.max_window_seconds < 0:
++        parser.error("--max-window-seconds must be nonnegative")
++    window_suffix = f"_max{args.max_window_seconds}s" if args.max_window_seconds else ""
++    pipeline_id = PIPELINE_ID + window_suffix
++    out_root = args.out_root or DEFAULT_OUT.with_name(DEFAULT_OUT.name + window_suffix)
+     data_dir = args.data_dir.resolve()
+     bench, manifest = validate_source(data_dir)
+     selected = balanced_order(bench)[args.start:args.start + args.count]
+-    batch_dir = args.out_root.resolve() / f"batch_{args.start:03d}_{args.start + args.count:03d}"
++    batch_dir = out_root.resolve() / f"batch_{args.start:03d}_{args.start + args.count:03d}"
+     summary = {"batch_dir": str(batch_dir), "episodes": len(selected),
++               "pipeline_id": pipeline_id, "max_window_seconds": args.max_window_seconds or None,
+                "l2_segments": sum(int(row["l2_count"]) for row in selected),
+                "manual_label_groups": dict(sorted(Counter(map(label_group, selected)).items())),
+                "episode_ids": [int(row["episode_raw_id"]) for row in selected]}
+@@ -147,14 +156,16 @@
+     write_batch_manifest(batch_manifest, selected)
+     run_dir = batch_dir / "run"
+     if args.command == "status":
+-        print(json.dumps({**summary, "status": latest_status(run_dir / "results.jsonl", selected, args.model)},
++        print(json.dumps({**summary, "status": latest_status(run_dir / "results.jsonl", selected, args.model,
++                                                            pipeline_id=pipeline_id)},
+                          ensure_ascii=False, indent=2))
+         return 0
+     command = [sys.executable, str(REPO / "bench" / "object_sop_visible_l2_fine_benchmark.py"),
+                args.command, "--bench", str(batch_manifest),
+                "--annotations", str(data_dir / "neutral_l2_annotations.json"),
+                "--video-manifest", str(data_dir / "video_manifest.jsonl"),
+-               "--out", str(run_dir), "--model", args.model, "--workers", str(args.workers)]
++               "--out", str(run_dir), "--model", args.model, "--workers", str(args.workers),
++               "--max-window-seconds", str(args.max_window_seconds)]
+     if args.force:
+         if args.command != "run":
+             parser.error("--force only applies to run")
+--- a/tests/test_object_sop_visible_fine.py
++++ b/tests/test_object_sop_visible_fine.py
+@@ -28,6 +28,28 @@
+ 
+ 
+ class VisibleFineTests(unittest.TestCase):
++    def test_duration_cap_preserves_single_l2_padding_and_core_coverage(self):
++        boundaries = [0.0, 118.0, 161.0, 221.0, 245.0]
++        events = [{"index": i, "start_s": a, "end_s": b}
++                  for i, (a, b) in enumerate(zip(boundaries, boundaries[1:]), 1)]
++        legacy = l2_windows.windows_for(events, core_events=8, context_seconds=4)
++        self.assertEqual([w["core_l2_indexes"] for w in legacy], [[1, 2, 3, 4]])
++        windows = l2_windows.windows_for(events, core_events=8, context_seconds=4,
++                                         max_window_seconds=120)
++        self.assertEqual([w["core_l2_indexes"] for w in windows], [[1], [2, 3], [4]])
++        self.assertEqual([(w["start_s"], w["end_s"]) for w in windows],
++                         [(0, 122), (114, 225), (217, 245)])
++        self.assertEqual([w["index"] for w in windows], [1, 2, 3])
++
++    def test_duration_cap_counts_padding_and_excludes_exact_threshold(self):
++        events = [{"index": 1, "start_s": 0.0, "end_s": 60.0},
++                  {"index": 2, "start_s": 60.0, "end_s": 116.0},
++                  {"index": 3, "start_s": 116.0, "end_s": 130.0}]
++        windows = l2_windows.windows_for(events, core_events=8, context_seconds=4,
++                                         max_window_seconds=120)
++        self.assertEqual([w["core_l2_indexes"] for w in windows], [[1], [2, 3]])
++        self.assertEqual(windows[0]["end_s"], 64)
++
+     def test_count_motion_proxy_prompt_changes_only_in_opt_in_variant(self):
+         requirement = {"action_id": "C1", "sop_clause": "wipe the cup twice",
+                        "target_phrase": "2 times", "target_count": 2}
+--- a/tests/test_run_fine_label_500_v3.py
++++ b/tests/test_run_fine_label_500_v3.py
+@@ -35,6 +35,11 @@
+                                            "pipeline_id": PIPELINE_ID, "model": "gpt-6-astra"}) + "\n")
+             self.assertEqual(latest_status(results, selected, "gpt-6-astra"), {"ok": 1})
+             self.assertEqual(latest_status(results, selected, "another-model"), {"other": 1})
++            capped = PIPELINE_ID + "_max120s"
++            self.assertEqual(latest_status(results, selected, "gpt-6-astra", pipeline_id=capped), {"other": 1})
++            results.write_text(json.dumps({"episode_raw_id": 1, "status": "ok",
++                                           "pipeline_id": capped, "model": "gpt-6-astra"}) + "\n")
++            self.assertEqual(latest_status(results, selected, "gpt-6-astra", pipeline_id=capped), {"ok": 1})
+ 
+ 
+ if __name__ == "__main__":

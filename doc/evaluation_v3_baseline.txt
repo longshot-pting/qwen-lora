@@ -1,0 +1,59 @@
+Qwen v3协议下的baseline评测
+日期：2026-11-24
+状态：首轮baseline也因ASCII解码错误失败；共享UTF-8修复及retry1计划已准备，尚未提交重跑任务。
+
+目的与模型
+使用新的Qwen prompt、窗口和视觉配置重新评测Qwen3.5-4B基座，作为v3微调效果的对照。
+不能直接用旧prompt/旧视觉预算下的baseline分数归因本轮微调效果。
+基座：/mnt/pfs/pfs-yc2F4O/modelTeam/liberai-checkpoint/panting/glove_data_check/base_models/Qwen3.5-4B。
+baseline不加载任何LoRA；v3对照组加载checkpoint-351。
+两组均调用scripts/evaluate_v3_episodes.py；baseline通过--baseline选择。
+--baseline与--adapter不能同时使用。baseline入口不传递ADAPTER环境变量给模型加载器。
+
+与v3保持一致的配置
+- 同一批108条验证episode，与此前评测保持相同ID、视频、SOP和参考标签；不重新划分。
+- 使用data/subtask_checks_v2_80s_core4_600episodes_per_action/val.jsonl及其本地Qwen prompt版本。
+- 粗略阶段最多4个核心subtask，包含前后各4秒上下文后的展示时长严格小于80秒。
+- 三视角、2fps，IMAGE_MAX_TOKEN_NUM=512（每张输入拼图的上限）。
+- bfloat16、qwen3_5模板、关闭thinking、添加non-thinking前缀。
+- 输入与生成合计上限65536；temperature=0，最大生成8192 tokens。
+- 四张卡各加载一个基座副本，27条episode/卡；一个episode内所有调用串行执行。
+- 每个episode从空动作历史开始，只回传该模型已经输出且通过校验的observed_actions。
+- 计数定位和必要的视觉恢复也使用各模型自己的输出，一次调用只复核一个动作。
+- 相同输出校验、episode失败规则和评分口径，无效结果保留在统计分母中。
+
+参考与输出
+当前v3参考共403条（271窗口+132计数）；真实闭环调用数受模型定位和恢复行为影响。
+两组都输出metrics.json、episode_metrics.json、metrics.csv、predictions.jsonl以及每个episode的result.json。
+metrics.json中的v3_reference_requests表示v3格式验证参考，在baseline报告中也使用该字段名。
+historical_aligned_reference对齐760个原始L2、108个最终遗漏、132个计数动作。
+episode_reference使用历史closedloop-retry1冻结的同一批教师episode结论。
+这些指标是与教师的一致性，非人工真值正确率。完整评分说明见doc/evaluation_v3_closedloop.txt。
+baseline调用原文与实际输入保存在baseline.worker*.calls.jsonl，四卡日志为baseline.worker*.log。
+新版baseline与v3的窗口划分相同，可以直接比较它们的窗口级指标；与旧窗口划分的结果比较时使用原始L2对齐指标。
+
+仅生成本地评测计划，不加载模型
+  DRY_RUN=1 bash scripts/run_v3_baseline_evaluation.sh
+
+仅查看百舸任务定义，不读凭证、不提交
+  DRY_RUN=1 bash scripts/submit_baige_train.sh eval-v3-baseline
+
+提交baseline四卡百舸任务
+  bash scripts/submit_baige_train.sh eval-v3-baseline
+
+已有四卡环境直接运行
+  bash scripts/run_v3_baseline_evaluation.sh
+
+仅重新汇总完整输出
+  MERGE_ONLY=1 bash scripts/run_v3_baseline_evaluation.sh
+
+对应的v3四卡百舸入口仍为
+  bash scripts/submit_baige_train.sh eval-v3
+
+任务名：ei-songlinze-qwen35-test-20261124-600episodes-v3-baseline-retry1
+默认输出：output/ei-songlinze-qwen35-test-20261124-600episodes-v3-baseline-retry1
+v3对照输出：output/ei-songlinze-qwen35-test-20261124-600episodes-v3-closedloop-retry1
+两项任务各申请4张卡，不是两项任务共同分配4张卡。
+已有生成结果会被拒绝覆盖；本地重跑通过EVAL_OUTPUT指定新目录，云任务通过BAIGE_JOB_NAME指定新任务名。
+
+UTF-8修复、验证记录与checkpoint位置说明见doc/evaluation_v3_closedloop.txt及doc/evaluation_v3_utf8_fix_20261124.txt。

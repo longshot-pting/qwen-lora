@@ -1,0 +1,7 @@
+# v4 uses the current 1000-episode data and the v3 visual token cap.
+source "$(dirname "${BASH_SOURCE[0]}")/current_training_dataset.sh"
+QWEN_V4_DATASET_DIR="$QWEN_DEFAULT_DATASET_DIR"
+QWEN_V4_IMAGE_MAX_TOKEN_NUM="$QWEN_DEFAULT_IMAGE_MAX_TOKEN_NUM"
+QWEN_V4_TRAIN_JOB_NAME="$QWEN_DEFAULT_TRAIN_JOB_NAME"
+QWEN_V4_PROBE_JOB_NAME="$QWEN_DEFAULT_PROBE_JOB_NAME"
+QWEN_V4_PROMPT_REVISION=count_observation_v1

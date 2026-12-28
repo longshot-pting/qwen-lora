@@ -1,0 +1,58 @@
+v3 / baseline 评测 UTF-8 修复与重跑说明
+日期：2026-11-24
+状态：两组代码修复、测试及四卡重跑计划已完成；尚未提交重跑任务，尚未运行修复后的真实GPU生成。
+
+实际错误
+用户提供的云日志只显示父进程 RuntimeError: Worker 2 exited 1。
+查看两组 output 目录中的 *.worker2.log，实际均为：
+  episode 2072125 completed
+  episode 2150420 pipeline_error
+  qwen.TEMPLATE.read_text()
+  UnicodeDecodeError: 'ascii' codec can't decode byte 0xe2 in position 2149
+失败时已成功加载模型并完成第一条episode；直接错误是默认文本解码使用ASCII。
+这次任务终止不是由日志中的OOM触发。
+
+修复内容
+1. scripts/evaluate_v3_episodes.py 的模板、数据、JSONL结果及CSV读写显式指定UTF-8。
+2. scripts/predict_episode.py 的实际窗口模板读取同样显式指定UTF-8。
+3. scripts/run_v3_episode_evaluation.sh 和 worker_environment 强制设置
+     PYTHONUTF8=1
+     PYTHONIOENCODING=utf-8
+   Python解释器在启动时开启UTF-8模式，运行中LC_CTYPE改变也不会影响依赖库使用的默认文本I/O。
+   baseline包装入口调用同一个启动脚本，因此两组均覆盖。
+4. 父进程检测worker失败时，把对应日志路径及末尾25行输出到主日志，便于直接定位实际错误。
+5. 默认任务名、Python输出目录及shell输出目录均切换到retry1，保留旧失败现场，不混用结果。
+
+checkpoint
+Python入口及shell入口默认adapter均改为：
+/mnt/pfs/pfs-yc2F4O/modelTeam/liberai-checkpoint/panting/glove_data_check/qwen_lora/ei-songlinze-qwen35-sft-20261123-600episodes-v3/v0-20261123-125959/checkpoint-351
+权重SHA256：efe845508619b2a0f1cd2113d2283ef48651dc88578ec287b381455b1dada354
+与原评测所用权重一致；checkpoint中的训练参数、Qwen prompt契约均通过校验。
+baseline的adapter仍为null，只加载Qwen3.5-4B基座。
+此次未修改prompt内容、输出协议或训练数据；prompt契约SHA256仍为：
+4fb6466d62fee175335a9488adf89b9fda8de0daa7dc35d7623c066d240c97a2
+
+验证
+- 52项单元测试全部通过，三个启动/提交shell脚本通过bash -n。
+- 新增回归：模拟推理后LC_CTYPE变为C，再处理下一条episode；同时保留中文动作输出及后续历史。
+- 将该回归运行在修复前代码上，v3与baseline均复现UnicodeDecodeError；修复后两组均通过。
+- 真实子进程测试确认PYTHONUTF8在启动时生效；变为C locale后，默认JSON写入及标准输出仍支持中文。
+- 两组plan-only运行通过，归档checkpoint路径和版本通过校验；108条验证episode及四卡分配与失败前完全一致。
+- 每卡27条episode，单episode内串行；403条参考、760个原始L2，参考标签差异为0。
+- v3/baseline的prompt、数据、视频来源、推理设置和分片一致；baseline未加载adapter。
+- 已保存新的episode_plan.json、cloud_job_plan.json及preflight.json；云任务DRY_RUN显示submitted=false。
+- 本地验证未加载真实GPU模型；仍需提交新任务验证实际推理。
+
+提交命令（本轮没有执行）
+  bash scripts/submit_baige_train.sh eval-v3
+  bash scripts/submit_baige_train.sh eval-v3-baseline
+
+新的任务名（各申请4张卡）
+  ei-songlinze-qwen35-test-20261124-600episodes-v3-closedloop-retry1
+  ei-songlinze-qwen35-test-20261124-600episodes-v3-baseline-retry1
+
+新的默认输出目录
+  output/ei-songlinze-qwen35-test-20261124-600episodes-v3-closedloop-retry1
+  output/ei-songlinze-qwen35-test-20261124-600episodes-v3-baseline-retry1
+
+旧失败目录保持原样，不参与新轮汇总，也未删除旧训练checkpoint副本。

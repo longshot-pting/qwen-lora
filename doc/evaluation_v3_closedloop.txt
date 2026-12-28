@@ -1,0 +1,99 @@
+Qwen v3 验证集闭环评测：代码与启动说明
+日期：2026-11-24
+状态：首轮评测因ASCII解码错误失败；UTF-8修复及retry1四卡计划已准备，尚未提交重跑任务。
+
+2026-11-24补充：相同新配置与prompt下的baseline已准备，详见doc/evaluation_v3_baseline.txt。
+两组复用同一评测程序，区别为baseline不加载LoRA，v3加载checkpoint-351；各自单独使用四张卡。
+
+模型与协议
+- 默认 LoRA：/mnt/pfs/pfs-yc2F4O/modelTeam/liberai-checkpoint/panting/glove_data_check/qwen_lora/ei-songlinze-qwen35-sft-20261123-600episodes-v3/v0-20261123-125959/checkpoint-351。
+- 基础模型：/mnt/pfs/pfs-yc2F4O/modelTeam/liberai-checkpoint/panting/glove_data_check/base_models/Qwen3.5-4B。
+- 使用 Qwen 自己维护的 subtask_checks_v2 模板、解析与窗口规则，不读取 Astra 当前 prompt。
+- 主窗口最多4个核心subtask，含前后各4秒上下文严格小于80秒；三视角、2fps；每图视觉token上限512。
+- temperature=0，max_new_tokens=8192，与此前生成评测的输出预算保持一致。
+- 显式使用bfloat16、qwen3_5聊天模板、关闭thinking并添加相同的non-thinking前缀。
+- 输入加生成的总长度上限固定为65,536；输入超限报错，不静默截断动作历史。
+- 启动前核对checkpoint实际训练args.json中的精度、聊天模板和长度设置。
+- 一张卡一个完整模型副本，共四个worker；默认每卡27条episode。
+- 每条episode内，窗口、恢复定位和计数请求串行执行；episode结束后才开始下一条。
+- 第一窗口历史为[]，后续只追加该模型本episode已通过校验的observed_actions。
+- 不使用教师动作历史、教师last_action或教师计数定位；训练参考答案仅用于事后评分。
+- 计数复核按模型定位与必要的视觉恢复决定区间，每次只复核一个action_id。
+
+与历史评测的数据对齐
+- 当前v3验证输入：data/subtask_checks_v2_80s_core4_600episodes_per_action/val.jsonl。
+- 历史参考：data/v3_120s_motion_proxy_600episodes_per_action/val.jsonl。
+- 历史参考SHA256：0777a64be1d2c4a3b8ce41d43f9efc66257bb7c23e9e58c12ab1caa5f58b2394。
+- 与此前教师历史版本和closedloop-retry1使用的是同一批108条验证episode，未重新抽样。
+- 对齐episode ID、原始标注/视频来源路径、SOP、原始L2边界和计数参考答案；检查无训练集交集。
+- 新版窗口改变后，输入为271条粗略窗口+132条计数参考=403条；此前为159+132=291条。
+- v3分片标签合并回原始L2后，经实际核验与旧版五项标签参考无差异。
+- 不将窗口级全对率跨这两种窗口划分直接比较。
+
+输出与统计口径
+1. v3_reference_requests：按当前403条请求计算格式、五项质量标签、最终遗漏和计数指标。
+2. historical_aligned_reference：使用以前固定的760个原始L2、108个最终遗漏判断、132个计数动作。
+   同一原始L2的分片按1 > unknown > 0 > not_applicable合并；缺失任一分片则该原始L2记INVALID。
+   使用原始阶段一预测，不把最终的回填标签混入阶段一横向对比。
+   不统计旧阶段一wrong_count的unknown/not_applicable占位监督；计数能力看独立复核指标。
+3. episode_reference：与closedloop-retry1/episode_metrics.json中冻结的同一108条教师episode结论比较。
+4. 所有参考决定进入分母；无效输出和依赖失败不静默过滤。指标是教师一致率，不是人工真值正确率。
+
+失败与日志
+- 无效模型输出中止该episode；保留通过的前缀和失败原文，未执行参考项标为not_run_dependency_failure。
+- 随后继续下一个episode；不会替换成教师历史，也不自动修复或重试生成。
+- OOM、模型加载、视频采样等基础设施异常保留现场后终止worker，父进程停止其他worker，避免生成伪完成报告。
+- 主程序会检查checkpoint、数据、历史参考、评测代码和Qwen协议哈希，防止规划与执行/汇总混用版本。
+
+入口
+本地仅生成计划，不加载模型：
+  DRY_RUN=1 bash scripts/run_v3_episode_evaluation.sh
+
+云任务仅检查定义，不读凭证或提交任务：
+  DRY_RUN=1 bash scripts/submit_baige_train.sh eval-v3
+
+提交四卡百舸评测任务（本轮未执行）：
+  bash scripts/submit_baige_train.sh eval-v3
+
+在已有四卡GPU环境直接运行：
+  bash scripts/run_v3_episode_evaluation.sh
+
+仅重新汇总已有完整输出：
+  MERGE_ONLY=1 bash scripts/run_v3_episode_evaluation.sh
+
+可覆盖环境变量：ADAPTER / EVAL_OUTPUT / EVAL_DEVICES / EVAL_MAX_NEW_TOKENS。
+已有生成输出的目录会被拒绝覆盖；重跑请更换EVAL_OUTPUT。规划目录可以直接用于第一次正式运行。
+
+默认任务名与输出目录
+- 任务名：ei-songlinze-qwen35-test-20261124-600episodes-v3-closedloop-retry1。
+- 输出：output/ei-songlinze-qwen35-test-20261124-600episodes-v3-closedloop-retry1。
+- episode_plan.json：108条验证episode、源数据哈希、四卡分片和配置。
+- worker0.episodes.json至worker3.episodes.json：每卡完整episode列表。
+- v3.workerN.calls.jsonl：实际模型输入、图片路径、原始回复、耗时、finish_reason。
+- v3.workerN.jsonl：对应v3验证集原始行号的结果及依赖失败记录。
+- episodes/<id>/result.json：完整生产管线结果、动作历史和原L2合并标签。
+- episodes/<id>/inputs/：实际使用的窗口及计数图片，便于人工复核。
+- predictions.jsonl：按403条验证参考顺序合并。
+- metrics.json / metrics.csv：两套标签指标及episode指标。
+- aligned_decisions.jsonl：与历史参考逐项对齐的决定，包含INVALID。
+- episode_metrics.json：冻结教师episode结论及本次模型结论。
+
+本地测试覆盖
+- 四卡episode分片完整且不重叠。
+- 同episode窗口串行、使用模型自身动作历史、跨episode清空历史。
+- 模型自身计数定位及视觉恢复；单动作计数调用。
+- 无效episode保留完整分母并继续后续episode。
+- 不完整分片不能作为完整原L2评分。
+- 原L2/计数/episode汇总包含失败样本。
+- 基础设施异常保留失败输入并停止worker。
+- 历史episode/计数参考被修改时拒绝运行，规划后输入变化时拒绝混用。
+
+2026-11-24 UTF-8修复
+- 原评测的worker 2在episode 2150420读取Qwen模板时触发UnicodeDecodeError；baseline也出现相同错误。
+- 相关模板、JSONL、CSV读写显式指定UTF-8；主启动脚本和worker启用PYTHONUTF8=1、PYTHONIOENCODING=utf-8，避免运行中locale变为C/ASCII影响默认文本I/O。
+- 父进程发现worker失败时会把对应日志路径及末尾25行同步输出到主日志。
+- 不修改Qwen prompt内容/协议源文件，也不重新导出数据；checkpoint与数据的原prompt契约校验仍保持严格匹配。
+- 默认adapter切换到已归档的checkpoint-351；不依赖原output目录中的checkpoint副本。
+- v3与baseline均改用retry1任务名和输出目录，旧失败结果完整保留，不用于新轮汇总。
+- 修复验证：52项单元测试通过，包括推理后切换LC_CTYPE为C、连续处理episode和中文动作历史，以及子进程在C locale下默认文本I/O。
+- 重跑尚未提交，尚未进行修复后的真实GPU生成验证；新一轮需要完整重新评测108条episode。

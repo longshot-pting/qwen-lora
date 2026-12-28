@@ -1,0 +1,35 @@
+Qwen 恢复定位调整：1 FPS 与整数编号
+日期：2026-11-24
+
+当前实现
+- scripts/qwen_recovery.py：恢复定位的推理专用 prompt、1 FPS 采样与版本记录。
+- scripts/predict_episode.py 的 review_counts()：Qwen subtask 协议调用上述模块。
+- scripts/evaluate_v3_episodes.py：v3 和 baseline 共用新分支；评测计划固定 recovery_contract。
+
+采样
+恢复定位按窗口 start_s 起，每隔1秒重新提取同步三视角帧，采样点小于 end_s。
+每张拼图最多4个时间列，另保留原窗口首尾姿态图；图片旁的时间文本与新采样点一致。
+实际执行恢复定位时才生成图片，保存在 episodes/<id>/inputs/recovery/<window>/。
+每个窗口保存 sampling.json 和包含 <image> 占位的完整 prompt.txt。
+粗略质检原有采样及后续密集计数采样设置不变。
+
+prompt
+明确 subtask_indexes 是 JSON 整数数组，编号对应 Core Subtask intervals 中的 Subtask-XX。
+例如 Subtask-04 返回4，不能填写起止秒数、时间区间或字符串。
+提供非空整数数组的格式示例；仍要求仅使用当前核心窗口编号，不重复。
+当前 prompt 由 scripts/qwen_recovery.py 构造；原恢复分支的冻结来源仍在 scripts/qwen_prompt_builders.py。
+2026-11-25 已清理临时导出的两版示例；正式评测的实际请求及原始回复继续保留在对应评测输出目录。
+
+版本与兼容
+新恢复定位是推理专用分支，不属于现有训练样本，因此单独记录 qwen_count_recovery_1fps_v1 版本。
+训练使用的 qwen_prompt_builders.py 和全部训练 prompt 源文件保持原样，既有训练数据/checkpoint的严格版本校验继续有效。
+原 qwen_prompt_builders.recovery_request() 保留作为冻结来源；当前Qwen subtask推理不再使用它构造恢复请求。
+v2 legacy 协议继续使用其原恢复分支。
+已有评测结果和计划未重写；重新评测必须使用新的 EVAL_OUTPUT 或 BAIGE_JOB_NAME，避免覆盖旧结果。
+
+验证
+- 55项单元测试通过，包括1 FPS跨拼图的时间/图片对齐、短窗口、编号与秒数区分、v3/baseline闭环恢复及独立版本校验。
+- 实际视频采样检查：episode2310085第1窗口生成39个1 FPS同步采样点，原22张输入图变为12张（含首尾图）。
+- 检查报告：output/preflight_recovery_1fps/media_smoke.json。
+- 临时采样图、prompt及计划预览已于2026-11-25清理；采样结论保留于上述检查报告，实际推理时重新生成输入。
+- 未提交训练或评测云任务，未调用真实模型检验恢复成功率。
