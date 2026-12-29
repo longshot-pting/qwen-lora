@@ -127,10 +127,11 @@ class LiberMetricsCallback(TrainerCallback):
         )
 
     def on_train_end(self, args, state, control, **kwargs):
+        event_name = "sft_done" if os.environ.get("LIBER_CHAINED_EVAL") == "1" else "train_done"
         self._append(
             args.output_dir,
             {
-                "event": "train_done",
+                "event": event_name,
                 "stage": "sft",
                 "step": int(state.global_step),
                 "total_steps": int(state.max_steps),

@@ -303,12 +303,32 @@ def main() -> int:
 
     # Load inference backend
     if args.engine == "swift":
+        import torch
+        os.environ.setdefault("QWEN35_VISION_CHUNK_PATCHES", "16384")
         import qwen35_collab_template  # noqa: F401
         import qwen35_collab_chunks  # noqa: F401
-        from swift.infer_engine import InferRequest, PtEngine, RequestConfig
+        from peft import PeftModel
+        from swift import get_model_processor, get_template
+        from swift.infer_engine import InferRequest, RequestConfig, TransformersEngine
 
-        engine = PtEngine(str(args.base_model), adapters=[str(args.adapter)], max_batch_size=1)
+        t_load = time.monotonic()
+        model, processor = get_model_processor(str(args.base_model), torch_dtype=torch.bfloat16)
+        model = PeftModel.from_pretrained(model, str(args.adapter))
+        template = get_template(
+            processor,
+            enable_thinking=False,
+            add_non_thinking_prefix=True,
+            max_length=65536,
+            truncation_strategy="raise",
+        )
+        engine = TransformersEngine(model, template=template, max_batch_size=1)
+        engine.max_model_len = 65536
         req_cfg = RequestConfig(max_tokens=args.max_new_tokens, temperature=0.0)
+        print(
+            f"[Worker {args.worker_index}] Loaded swift base={args.base_model.name} + adapter={args.adapter} "
+            f"in {time.monotonic() - t_load:.1f}s (IMAGE_MAX_TOKEN_NUM={os.environ.get('IMAGE_MAX_TOKEN_NUM')})",
+            flush=True,
+        )
 
         def generate_reply(req_dict: dict) -> str:
             choice = engine.infer([InferRequest(**copy.deepcopy(req_dict))], request_config=req_cfg)[0].choices[0]
