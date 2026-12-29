@@ -305,6 +305,10 @@ def main() -> int:
     if args.engine == "swift":
         import torch
         os.environ.setdefault("QWEN35_VISION_CHUNK_PATCHES", "16384")
+        try:
+            import qwen35_fla_fastpath  # noqa: F401
+        except ImportError:
+            pass
         import qwen35_collab_template  # noqa: F401
         import qwen35_collab_chunks  # noqa: F401
         from peft import PeftModel

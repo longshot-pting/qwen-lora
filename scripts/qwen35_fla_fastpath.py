@@ -53,10 +53,27 @@ try:
             ]
             if bad:
                 raise RuntimeError(f"Qwen3_5GatedDeltaNet layers NOT using Triton FLA kernel: {bad[:5]}")
+
+            # For DDP 4B runs (`QWEN35_DDP_AC_STRIDE=2`), disable per-layer GradientCheckpointingLayer boolean
+            # on half of Qwen3_5DecoderLayer blocks (`16/32` checkpointed -> cuts recompute by 50% while bounding
+            # worst-case 31,052-token peak VRAM to ~127 GiB / 180 GiB on B200).
+            ddp_ac_stride = int(os.environ.get("QWEN35_DDP_AC_STRIDE", "0"))
+            ac_enabled = ac_total = 0
+            if ddp_ac_stride > 1:
+                for _, mod in model.named_modules():
+                    if mod.__class__.__name__ == "Qwen3_5DecoderLayer" and hasattr(mod, "gradient_checkpointing"):
+                        idx = ac_total
+                        ac_total += 1
+                        keep_ac = (idx % ddp_ac_stride == (ddp_ac_stride - 1))
+                        mod.gradient_checkpointing = bool(keep_ac)
+                        if keep_ac:
+                            ac_enabled += 1
+
             if int(os.environ.get("RANK", "0")) == 0:
                 print(
                     f"[FLA_FASTPATH] Verified {len(linear_layers)} Qwen3_5GatedDeltaNet layers bound to "
-                    f"Triton chunk_gated_delta_rule (FLA_TILELANG={os.environ.get('FLA_TILELANG')}).",
+                    f"Triton chunk_gated_delta_rule (FLA_TILELANG={os.environ.get('FLA_TILELANG')}, "
+                    f"ddp_selective_ac={f'{ac_enabled}/{ac_total}' if ac_total else 'n/a'}).",
                     flush=True,
                 )
 

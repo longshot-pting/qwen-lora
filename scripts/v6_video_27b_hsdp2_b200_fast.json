@@ -2,7 +2,7 @@
   "fsdp": "full_shard auto_wrap",
   "fsdp_config": {
     "fsdp_version": 2,
-    "reshard_after_forward": false,
+    "reshard_after_forward": true,
     "auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
     "transformer_layer_cls_to_wrap": ["Qwen3_5DecoderLayer"],
     "ignored_modules": ".*\\.visual(?:\\..*)?",

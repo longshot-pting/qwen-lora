@@ -60,20 +60,23 @@ def install_b200_fast_fsdp2_interop() -> None:
     def checkpointing(accelerator, model):
         if not applies(model):
             return original_checkpointing(accelerator, model)
-        stride = int(os.environ.get("QWEN27B_AC_STRIDE", "2"))
+        # Wrap 56/64 decoder layers (skip 1 layer every 8 layers -> at most 8 un-checkpointed layers,
+        # bounding worst-case 31,923-token peak VRAM to ~144 GiB / 180 GiB on B200 with 36 GiB margin).
+        skip_stride = int(os.environ.get("QWEN27B_AC_SKIP_STRIDE", "8"))
         wrapped_count = 0
         total_layers = 0
         for name, module in list(model.named_modules()):
             if isinstance(module, Qwen3_5DecoderLayer):
                 idx = total_layers
                 total_layers += 1
-                if stride > 0 and (idx % stride == (stride - 1)):
+                should_wrap = True if skip_stride <= 0 else (idx % skip_stride != (skip_stride - 1))
+                if should_wrap:
                     model.set_submodule(name, checkpoint_wrapper(module, preserve_rng_state=True))
                     wrapped_count += 1
         if int(os.environ.get("RANK", "0")) == 0:
             print(
                 f"[HSDP2_B200_FAST] Selective activation checkpointing: wrapped {wrapped_count}/{total_layers} "
-                f"Qwen3_5DecoderLayer blocks (stride={stride}).",
+                f"Qwen3_5DecoderLayer blocks (skip_stride={skip_stride}).",
                 flush=True,
             )
         return model

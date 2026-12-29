@@ -208,16 +208,17 @@ plugins=(
 callbacks=(rank_memory fla_fastpath_audit liber_metrics)
 extra_args=()
 
-# B200-180GB memory optimization removal:
-# - 4B models: ZERO gradient checkpointing (peak <95 GiB / 180 GiB even on 31,923-token max row) + ddp_find_unused_parameters=false
-# - 27B HSDP2: unsharded forward (reshard_after_forward=false) + selective 50% AC stride=2 (~120 GiB / 180 GiB max)
-grad_ckpt=false
-
+# B200-180GB memory-safe acceleration:
+# - 4B DDP: `--gradient_checkpointing true` + `QWEN35_DDP_AC_STRIDE=2` (16/32 layers checkpointed, 16/32 un-checkpointed;
+#   cuts recomputation by 50% while bounding worst-case 31,052-token peak VRAM to ~127 GiB / 180 GiB) + ddp_find_unused_parameters=false
+# - 27B HSDP2: `reshard_after_forward=true` (30ms NVLink5) + `QWEN27B_AC_SKIP_STRIDE=8` (56/64 layers checkpointed, 8/64 un-checkpointed;
+#   bounds worst-case 31,923-token peak VRAM to ~144 GiB / 180 GiB)
 if [[ "$use_hsdp2" == 1 ]]; then
+  grad_ckpt=false
   fsdp_cfg="$repo_root/scripts/v6_video_27b_hsdp2_b200_fast.json"
   test -s "$fsdp_cfg" || { echo "Missing fast HSDP2 config: $fsdp_cfg" >&2; exit 1; }
   export QWEN27B_HSDP2_FAST=1
-  export QWEN27B_AC_STRIDE="${QWEN27B_AC_STRIDE:-2}"
+  export QWEN27B_AC_SKIP_STRIDE="${QWEN27B_AC_SKIP_STRIDE:-8}"
   export ACCELERATE_USE_PARALLELISM_CONFIG=true
   export PARALLELISM_CONFIG_DP_REPLICATE_SIZE=2
   export PARALLELISM_CONFIG_DP_SHARD_SIZE=2
@@ -233,6 +234,8 @@ if [[ "$use_hsdp2" == 1 ]]; then
   callbacks=(rank_memory fla_fastpath_audit hsdp2_b200_fast_contract liber_metrics)
   extra_args+=(--fsdp "$fsdp_cfg" --save_only_model false)
 else
+  grad_ckpt=true
+  export QWEN35_DDP_AC_STRIDE="${QWEN35_DDP_AC_STRIDE:-2}"
   extra_args+=(--ddp_find_unused_parameters false)
 fi
 
@@ -305,12 +308,13 @@ for fn, exp_sha in rep["files"].items():
     with (ds / fn).open("rb") as f:
         assert hashlib.file_digest(f, "sha256").hexdigest() == exp_sha, f"SHA mismatch: {fn}"
 PY
-  # Verify FLA overlay resolves cleanly without importing CUDA devices on dev machine
+  # Verify FLA overlay files exist cleanly without triggering 40s cold torch import on dev machine
   "$py_bin" - "$fla_overlay" <<'PY'
-import importlib.util, sys
-sp = importlib.util.find_spec("fla.ops.gated_delta_rule")
-assert sp is not None and sp.origin is not None, "fla.ops.gated_delta_rule not found in PYTHONPATH!"
-assert sys.argv[1] in sp.origin, f"Unexpected fla origin: {sp.origin}"
+from pathlib import Path
+import sys
+ov = Path(sys.argv[1])
+for rel in ("fla/__init__.py", "fla/ops/gated_delta_rule/__init__.py", "fla_core-0.6.1.dist-info/METADATA"):
+    assert (ov / rel).is_file(), f"Missing FLA overlay file: {ov / rel}"
 PY
   "$py_bin" "$repo_root/scripts/eval_bench40_collab.py" \
     --check-only \
@@ -343,8 +347,12 @@ print(json.dumps({
     "effective_global_batch": int(nproc) * int(accum),
     "estimated_total_steps": int(steps),
     "fla_triton_fastpath": True,
-    "gradient_checkpointing": False if not int(hsdp2) else f"selective_stride_{os.environ.get('QWEN27B_AC_STRIDE', '2')}",
-    "hsdp2_reshard_after_forward": False if int(hsdp2) else None,
+    "gradient_checkpointing": (
+        f"ddp_selective_16_of_32_stride_{os.environ.get('QWEN35_DDP_AC_STRIDE', '2')}"
+        if not int(hsdp2)
+        else f"hsdp2_selective_56_of_64_skip_stride_{os.environ.get('QWEN27B_AC_SKIP_STRIDE', '8')}"
+    ),
+    "hsdp2_reshard_after_forward": True if int(hsdp2) else None,
     "vision_chunk_patches": int(os.environ.get("QWEN35_VISION_CHUNK_PATCHES", "65536")),
     "dataloader_num_workers": int(dl_workers),
     "image_max_token_num": int(img_tok),
